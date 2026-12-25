@@ -5,69 +5,75 @@ import { AppError } from "../lib/app-error";
 import { CreateOrderInput } from "../validators/order.schema";
 
 export const createOrder = async (data: CreateOrderInput) => {
-  return prisma.$transaction(async (tx) => {
-    const items = [...data.items].sort((a, b) =>
-      a.productId.localeCompare(b.productId),
-    );
+  return prisma.$transaction(
+    async (tx) => {
+      const items = [...data.items].sort((a, b) =>
+        a.productId.localeCompare(b.productId),
+      );
 
-    let subtotal = new Prisma.Decimal(0);
+      let subtotal = new Prisma.Decimal(0);
 
-    const orderItems = [];
+      const orderItems = [];
 
-    for (const item of items) {
-      const product = await tx.product.findUnique({
-        where: {
-          id: item.productId,
-        },
-      });
+      for (const item of items) {
+        const product = await tx.product.findUnique({
+          where: {
+            id: item.productId,
+          },
+        });
 
-      if (!product) {
-        throw new AppError(404, "Product not found");
+        if (!product) {
+          throw new AppError(404, "Product not found");
+        }
+
+        const updatedProduct = await tx.product.updateMany({
+          where: {
+            id: product.id,
+            stock: {
+              gte: item.quantity,
+            },
+          },
+          data: {
+            stock: {
+              decrement: item.quantity,
+            },
+          },
+        });
+
+        if (updatedProduct.count === 0) {
+          throw new AppError(409, `Insufficient stock for ${product.name}`);
+        }
+
+        const itemTotal = product.price.mul(item.quantity);
+
+        subtotal = subtotal.add(itemTotal);
+
+        orderItems.push({
+          productId: product.id,
+          quantity: item.quantity,
+          unitPrice: product.price,
+        });
       }
 
-      const updatedProduct = await tx.product.updateMany({
-        where: {
-          id: product.id,
-          stock: {
-            gte: item.quantity,
-          },
-        },
+      return tx.order.create({
         data: {
-          stock: {
-            decrement: item.quantity,
+          subtotal,
+          total: subtotal,
+          status: "CONFIRMED",
+          items: {
+            create: orderItems,
           },
         },
-      });
-
-      if (updatedProduct.count === 0) {
-        throw new AppError(409, `Insufficient stock for ${product.name}`);
-      }
-
-      const itemTotal = product.price.mul(item.quantity);
-
-      subtotal = subtotal.add(itemTotal);
-
-      orderItems.push({
-        productId: product.id,
-        quantity: item.quantity,
-        unitPrice: product.price,
-      });
-    }
-
-    return tx.order.create({
-      data: {
-        subtotal,
-        total: subtotal,
-        status: "CONFIRMED",
-        items: {
-          create: orderItems,
+        include: {
+          items: true,
         },
-      },
-      include: {
-        items: true,
-      },
-    });
-  });
+      });
+    },
+    {
+      maxWait: 10000,
+      timeout: 15000,
+    },
+  );
 };
 
 export const getOrderById = async (id: string) => {
